@@ -272,6 +272,32 @@ impl Store {
         .transpose()
     }
 
+    pub fn get_pending(
+        &self,
+        task_id: &str,
+        rpc_id: &serde_json::Value,
+    ) -> Result<Option<PendingRequest>> {
+        let rpc_id_json = serde_json::to_string(rpc_id)?;
+        let row: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT kind, params_json FROM pending_requests
+                 WHERE task_id=?1 AND rpc_id_json=?2 AND status='pending'",
+                params![task_id, rpc_id_json],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(kind, params)| {
+            Ok(PendingRequest {
+                rpc_id: rpc_id.clone(),
+                task_id: task_id.to_owned(),
+                kind: PendingRequestKind::from_str(&kind)?,
+                params: serde_json::from_str(&params)?,
+            })
+        })
+        .transpose()
+    }
+
     pub fn resolve_pending(
         &self,
         task_id: &str,
@@ -363,6 +389,41 @@ mod tests {
             .resolve_pending("uuid-1", &json!(42), "accepted")
             .unwrap();
         assert!(store.next_pending("uuid-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn gets_only_the_exact_pending_request() {
+        let store = Store::in_memory().unwrap();
+        store.insert_task(&task()).unwrap();
+        for rpc_id in [json!(41), json!(42)] {
+            store
+                .insert_pending(&PendingRequest {
+                    rpc_id,
+                    task_id: "uuid-1".into(),
+                    kind: PendingRequestKind::CommandApproval,
+                    params: json!({"command":"true"}),
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .get_pending("uuid-1", &json!(42))
+                .unwrap()
+                .unwrap()
+                .rpc_id,
+            json!(42)
+        );
+        assert!(store.get_pending("uuid-1", &json!(99)).unwrap().is_none());
+
+        store
+            .resolve_pending("uuid-1", &json!(41), "accepted")
+            .unwrap();
+        assert!(store.get_pending("uuid-1", &json!(41)).unwrap().is_none());
+        assert_eq!(
+            store.next_pending("uuid-1").unwrap().unwrap().rpc_id,
+            json!(42)
+        );
     }
 
     #[test]

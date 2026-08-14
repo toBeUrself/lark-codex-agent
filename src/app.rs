@@ -26,6 +26,7 @@ pub struct Agent {
     outbound_sequence: u64,
     agent_messages: HashMap<String, String>,
     loaded_threads: HashSet<String>,
+    approval_tokens: HashMap<String, String>,
     interactive_cards_enabled: bool,
 }
 
@@ -45,6 +46,7 @@ impl Agent {
             outbound_sequence: 0,
             agent_messages: HashMap::new(),
             loaded_threads: HashSet::new(),
+            approval_tokens: HashMap::new(),
             interactive_cards_enabled,
         }
     }
@@ -251,16 +253,33 @@ impl Agent {
             content: String::new(),
             reply_to: None,
         };
-        let result = match action.action.as_str() {
-            "approve" => {
-                self.resolve_approval(&synthetic_event, &action.task_id, true, action.session)
-                    .await
+        let binding = action
+            .request_id
+            .as_ref()
+            .zip(action.request_token.as_deref());
+        let result = match (action.action.as_str(), binding) {
+            (_, None) => Err(anyhow!("该审批卡片版本过旧或缺少请求绑定，请使用最新卡片")),
+            ("approve", Some((request_id, request_token))) => {
+                self.resolve_approval(
+                    &synthetic_event,
+                    &action.task_id,
+                    true,
+                    action.session,
+                    Some((request_id, request_token)),
+                )
+                .await
             }
-            "deny" => {
-                self.resolve_approval(&synthetic_event, &action.task_id, false, false)
-                    .await
+            ("deny", Some((request_id, request_token))) => {
+                self.resolve_approval(
+                    &synthetic_event,
+                    &action.task_id,
+                    false,
+                    false,
+                    Some((request_id, request_token)),
+                )
+                .await
             }
-            _ => bail!("不支持的审批卡片动作"),
+            _ => Err(anyhow!("不支持的审批卡片动作")),
         };
         if let Err(error) = result {
             self.reply(
@@ -294,10 +313,12 @@ impl Agent {
                 self.continue_task(event, &task_id, &prompt).await
             }
             InboundCommand::Approve { task_id, session } => {
-                self.resolve_approval(event, &task_id, true, session).await
+                self.resolve_approval(event, &task_id, true, session, None)
+                    .await
             }
             InboundCommand::Deny { task_id, reason } => {
-                self.resolve_approval(event, &task_id, false, false).await?;
+                self.resolve_approval(event, &task_id, false, false, None)
+                    .await?;
                 if let Some(reason) = reason {
                     self.reply(
                         &event.message_id,
@@ -497,15 +518,33 @@ impl Agent {
         display_id: &str,
         accept: bool,
         session: bool,
+        expected_binding: Option<(&Value, &str)>,
     ) -> Result<()> {
         let task = self.owned_task(display_id, &event.sender_id)?;
         if session && !self.config.raw.runtime.allow_session_approval {
             bail!("当前配置禁止 session 级授权，请使用 once");
         }
-        let pending = self
-            .store
-            .next_pending(&task.id)?
-            .context("任务当前没有等待处理的请求")?;
+        let pending = match expected_binding {
+            Some((request_id, request_token)) => {
+                let pending = self
+                    .store
+                    .get_pending(&task.id, request_id)?
+                    .context("该审批请求已处理、已过期或不属于当前任务")?;
+                if !approval_token_matches(
+                    &self.approval_tokens,
+                    &task.id,
+                    request_id,
+                    request_token,
+                )? {
+                    bail!("审批卡片与当前请求不匹配或已失效");
+                }
+                pending
+            }
+            None => self
+                .store
+                .next_pending(&task.id)?
+                .context("任务当前没有等待处理的请求")?,
+        };
         let result = approval_response(&pending, accept, session)?;
         self.rpc.respond(pending.rpc_id.clone(), result).await?;
         self.store.resolve_pending(
@@ -513,6 +552,8 @@ impl Agent {
             &pending.rpc_id,
             if accept { "accepted" } else { "declined" },
         )?;
+        self.approval_tokens
+            .remove(&approval_request_key(&task.id, &pending.rpc_id)?);
         self.store.set_status(&task.id, TaskStatus::Running)?;
         self.reply(
             &event.message_id,
@@ -555,6 +596,8 @@ impl Agent {
             .await?;
         self.store
             .resolve_pending(&task.id, &pending.rpc_id, "answered")?;
+        self.approval_tokens
+            .remove(&approval_request_key(&task.id, &pending.rpc_id)?);
         self.store.set_status(&task.id, TaskStatus::Running)?;
         self.reply(
             &event.message_id,
@@ -579,6 +622,8 @@ impl Agent {
             self.rpc.respond(pending.rpc_id.clone(), result).await?;
             self.store
                 .resolve_pending(&task.id, &pending.rpc_id, "cancelled")?;
+            self.approval_tokens
+                .remove(&approval_request_key(&task.id, &pending.rpc_id)?);
         }
         if let (Some(thread_id), Some(turn_id)) =
             (task.thread_id.as_deref(), task.turn_id.as_deref())
@@ -651,6 +696,11 @@ impl Agent {
             params,
         };
         self.store.insert_pending(&request)?;
+        let request_token = Uuid::new_v4().to_string();
+        self.approval_tokens.insert(
+            approval_request_key(&task.id, &request.rpc_id)?,
+            request_token.clone(),
+        );
         self.store.set_status(
             &task.id,
             if kind == PendingRequestKind::UserInput {
@@ -664,7 +714,8 @@ impl Agent {
             self.reply(&task.source_message_id, "pending", &text, &task.display_id)
                 .await;
         } else {
-            self.reply_approval_card(&task, &request, &text).await;
+            self.reply_approval_card(&task, &request, &request_token, &text)
+                .await;
         }
         Ok(())
     }
@@ -724,6 +775,8 @@ impl Agent {
                 {
                     self.store
                         .resolve_pending(&task.id, request_id, "resolved_by_server")?;
+                    self.approval_tokens
+                        .remove(&approval_request_key(&task.id, request_id)?);
                     if matches!(
                         task.status,
                         TaskStatus::WaitingApproval | TaskStatus::WaitingInput
@@ -761,6 +814,7 @@ impl Agent {
         &mut self,
         task: &Task,
         request: &PendingRequest,
+        request_token: &str,
         fallback_text: &str,
     ) {
         self.outbound_sequence += 1;
@@ -768,6 +822,7 @@ impl Agent {
         let card = approval_card(
             task,
             request,
+            request_token,
             self.config.raw.runtime.allow_session_approval,
         );
         if let Err(error) = self
@@ -791,6 +846,10 @@ impl Agent {
 struct ApprovalCardAction {
     action: String,
     task_id: String,
+    #[serde(default)]
+    request_id: Option<Value>,
+    #[serde(default)]
+    request_token: Option<String>,
     #[serde(default)]
     session: bool,
 }
@@ -904,7 +963,12 @@ fn format_pending_request(task: &Task, request: &PendingRequest) -> String {
     }
 }
 
-fn approval_card(task: &Task, request: &PendingRequest, allow_session: bool) -> Value {
+fn approval_card(
+    task: &Task,
+    request: &PendingRequest,
+    request_token: &str,
+    allow_session: bool,
+) -> Value {
     let detail = escape_card_markdown(&approval_card_detail(task, request));
     let callback = |action: &str, session: bool| {
         json!({
@@ -912,6 +976,8 @@ fn approval_card(task: &Task, request: &PendingRequest, allow_session: bool) -> 
             "value": {
                 "action": action,
                 "task_id": task.display_id,
+                "request_id": request.rpc_id,
+                "request_token": request_token,
                 "session": session
             }
         })
@@ -1052,6 +1118,20 @@ fn escape_card_markdown(value: &str) -> String {
         .collect()
 }
 
+fn approval_request_key(task_id: &str, rpc_id: &Value) -> Result<String> {
+    Ok(format!("{task_id}:{}", serde_json::to_string(rpc_id)?))
+}
+
+fn approval_token_matches(
+    tokens: &HashMap<String, String>,
+    task_id: &str,
+    rpc_id: &Value,
+    provided_token: &str,
+) -> Result<bool> {
+    let key = approval_request_key(task_id, rpc_id)?;
+    Ok(tokens.get(&key).map(String::as_str) == Some(provided_token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,7 +1195,7 @@ mod tests {
             kind: PendingRequestKind::CommandApproval,
             params: json!({"command":"echo *", "cwd":"/tmp/demo"}),
         };
-        let card = approval_card(&task, &request, true);
+        let card = approval_card(&task, &request, "token-1", true);
         assert_eq!(card["schema"], "2.0");
         let buttons = card.pointer("/body/elements/1/columns").unwrap();
         assert_eq!(buttons.as_array().unwrap().len(), 3);
@@ -1123,11 +1203,33 @@ mod tests {
             buttons[0]["elements"][0]["behaviors"][0]["value"]["task_id"],
             "LC-ABC123"
         );
+        assert_eq!(
+            buttons[0]["elements"][0]["behaviors"][0]["value"]["request_id"],
+            json!(1)
+        );
+        assert_eq!(
+            buttons[0]["elements"][0]["behaviors"][0]["value"]["request_token"],
+            "token-1"
+        );
         let content = card
             .pointer("/body/elements/0/columns/0/elements/0/content")
             .unwrap()
             .as_str()
             .unwrap();
         assert!(content.contains("echo &#42;"));
+    }
+
+    #[test]
+    fn approval_token_is_bound_to_task_and_rpc_request() {
+        let mut tokens = HashMap::new();
+        tokens.insert(
+            approval_request_key("task-1", &json!(7)).unwrap(),
+            "token-1".into(),
+        );
+
+        assert!(approval_token_matches(&tokens, "task-1", &json!(7), "token-1").unwrap());
+        assert!(!approval_token_matches(&tokens, "task-1", &json!(7), "old-token").unwrap());
+        assert!(!approval_token_matches(&tokens, "task-1", &json!(8), "token-1").unwrap());
+        assert!(!approval_token_matches(&tokens, "task-2", &json!(7), "token-1").unwrap());
     }
 }
