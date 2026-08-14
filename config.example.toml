@@ -12,6 +12,18 @@ sandbox = "workspace-write"
 approvals_reviewer = "user"
 # model = "" # 不配置时沿用本机 Codex 默认模型
 
+# LaunchAgent 不读取 shell 配置；非敏感的 MCP 环境变量可直接配置。
+# [codex.environment]
+# GITLAB_URL = "https://gitlab.example.com"
+# GITLAB_TOKEN_TYPE = "private-token"
+# JENKINS_URL = "https://jenkins.example.com"
+# JENKINS_USERNAME = "your-name"
+
+# Token 只保存到 macOS Keychain；这里仅配置 Keychain 条目标识。
+# [codex.keychain_environment]
+# GITLAB_TOKEN = { service = "lark-codex-agent", account = "GITLAB_TOKEN" }
+# JENKINS_API_TOKEN = { service = "lark-codex-agent", account = "JENKINS_API_TOKEN" }
+
 [runtime]
 max_concurrent_tasks = 1
 allow_session_approval = false

@@ -43,9 +43,13 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
-    pub async fn start(command: &Path) -> Result<(Arc<Self>, mpsc::Receiver<RpcEvent>)> {
+    pub async fn start(
+        command: &Path,
+        environment: &HashMap<String, String>,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<RpcEvent>)> {
         let mut child = Command::new(command)
             .args(["app-server", "--stdio"])
+            .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

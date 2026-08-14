@@ -421,7 +421,7 @@ impl Agent {
             &event.message_id,
             "created",
             &format!(
-                "任务 {} 已启动\n项目：{}\n目录：{}\n可使用 /status {} 查询状态",
+                "任务 {} 已启动\n项目：{}\n目录：{}\n查询状态请发送：\n/status {}",
                 task.display_id, task.project_alias, task.cwd, task.display_id
             ),
             &task.display_id,

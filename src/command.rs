@@ -63,7 +63,8 @@ pub fn parse_command(input: &str) -> Result<InboundCommand, ParseCommandError> {
             })
         }
         "/status" => Ok(InboundCommand::Status {
-            task_id: required_one(rest)?.to_owned(),
+            // 状态查询是只读操作；容忍用户复制提示文案时带上的尾部说明。
+            task_id: required_first(rest)?.to_owned(),
         }),
         "/continue" => {
             let (task_id, prompt) = required_pair(rest)?;
@@ -112,6 +113,13 @@ fn required_one(input: &str) -> Result<&str, ParseCommandError> {
         return Err(ParseCommandError::MissingArguments);
     }
     Ok(input)
+}
+
+fn required_first(input: &str) -> Result<&str, ParseCommandError> {
+    input
+        .split_whitespace()
+        .next()
+        .ok_or(ParseCommandError::MissingArguments)
 }
 
 fn required_pair(input: &str) -> Result<(&str, &str), ParseCommandError> {
@@ -185,7 +193,13 @@ mod tests {
             Err(ParseCommandError::MissingArguments)
         );
         assert_eq!(
-            parse_command("/status a b"),
+            parse_command("/status LC-123 查询状态").unwrap(),
+            InboundCommand::Status {
+                task_id: "LC-123".into(),
+            }
+        );
+        assert_eq!(
+            parse_command("/status"),
             Err(ParseCommandError::MissingArguments)
         );
     }

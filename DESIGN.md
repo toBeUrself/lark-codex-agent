@@ -220,6 +220,12 @@ sandbox = "workspace-write"
 approvals_reviewer = "user"
 model = "" # 空值表示沿用本机 Codex 默认值
 
+[codex.environment]
+GITLAB_URL = "https://gitlab.example.com" # 仅放非敏感值
+
+[codex.keychain_environment]
+GITLAB_TOKEN = { service = "lark-codex-agent", account = "GITLAB_TOKEN" }
+
 [runtime]
 max_concurrent_tasks = 2
 prevent_sleep_while_running = true
@@ -470,6 +476,7 @@ Lark 消息属于远程输入，即使来自白名单用户也不能直接拼接
 - 不通过 Lark 永久修改 execpolicy。
 - 不自动执行 `git add`、`git commit`、`git push`、部署、删除数据等后果明显的操作；需在需求或单次审批中明确说明。
 - Lark 通知展示命令、cwd、原因和申请权限，不只显示“是否允许”。
+- MCP Token 保存在 macOS Keychain，启动时读取后只注入 Codex App Server 子进程；不写入配置或 LaunchAgent plist。
 - 日志对 token、Authorization、Cookie、环境变量值等敏感字段脱敏。
 
 ### 12.3 审批防重放

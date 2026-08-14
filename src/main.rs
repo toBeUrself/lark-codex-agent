@@ -82,7 +82,9 @@ async fn main() -> Result<()> {
         Command::Doctor { config } => {
             let path = config.unwrap_or_else(default_config_path);
             let resolved = Config::load(&path)?;
-            let (rpc, _events) = RpcClient::start(&resolved.raw.codex.command).await?;
+            let codex_environment = resolved.raw.codex.resolve_environment()?;
+            let (rpc, _events) =
+                RpcClient::start(&resolved.raw.codex.command, &codex_environment).await?;
             let account = rpc
                 .request("account/read", serde_json::json!({"refreshToken": false}))
                 .await?;
@@ -220,7 +222,9 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let lark_command = config.raw.lark.command.clone();
     let interactive_cards = config.raw.lark.interactive_cards;
     let messenger = LarkMessenger::new(lark_command.clone());
-    let (rpc, mut rpc_events) = RpcClient::start(&config.raw.codex.command).await?;
+    let codex_environment = config.raw.codex.resolve_environment()?;
+    let (rpc, mut rpc_events) =
+        RpcClient::start(&config.raw.codex.command, &codex_environment).await?;
     let mut agent = Agent::new(config, store, rpc, messenger);
     let recovered = agent.recover_tasks().await?;
     if recovered > 0 {

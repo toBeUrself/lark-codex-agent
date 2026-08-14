@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -45,6 +46,17 @@ pub struct CodexConfig {
     pub approvals_reviewer: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub environment: HashMap<String, String>,
+    #[serde(default)]
+    pub keychain_environment: HashMap<String, KeychainSecret>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeychainSecret {
+    pub service: String,
+    pub account: String,
 }
 
 impl Default for CodexConfig {
@@ -55,7 +67,32 @@ impl Default for CodexConfig {
             sandbox: default_sandbox(),
             approvals_reviewer: default_reviewer(),
             model: None,
+            environment: HashMap::new(),
+            keychain_environment: HashMap::new(),
         }
+    }
+}
+
+impl CodexConfig {
+    pub fn resolve_environment(&self) -> Result<HashMap<String, String>> {
+        self.resolve_environment_with(read_keychain_secret)
+    }
+
+    fn resolve_environment_with<F>(&self, mut read_secret: F) -> Result<HashMap<String, String>>
+    where
+        F: FnMut(&KeychainSecret) -> Result<String>,
+    {
+        let mut environment = self.environment.clone();
+        for (name, secret) in &self.keychain_environment {
+            let value = read_secret(secret).with_context(|| {
+                format!(
+                    "读取环境变量 {name} 对应的 Keychain 条目失败（service={:?}, account={:?}）",
+                    secret.service, secret.account
+                )
+            })?;
+            environment.insert(name.clone(), value);
+        }
+        Ok(environment)
     }
 }
 
@@ -125,6 +162,24 @@ impl Config {
         if self.codex.approvals_reviewer != "user" {
             bail!("MVP 只允许 codex.approvals_reviewer=user");
         }
+        for name in self
+            .codex
+            .environment
+            .keys()
+            .chain(self.codex.keychain_environment.keys())
+        {
+            if !is_valid_environment_name(name) {
+                bail!("非法 Codex 环境变量名 {name:?}");
+            }
+        }
+        for (name, secret) in &self.codex.keychain_environment {
+            if self.codex.environment.contains_key(name) {
+                bail!("Codex 环境变量 {name:?} 不能同时配置明文和 Keychain 来源");
+            }
+            if secret.service.is_empty() || secret.account.is_empty() {
+                bail!("Codex Keychain 环境变量 {name:?} 的 service 和 account 不能为空");
+            }
+        }
 
         let mut projects = HashMap::new();
         for (alias, project) in &self.projects {
@@ -165,6 +220,36 @@ fn is_valid_alias(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn is_valid_environment_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+        })
+}
+
+fn read_keychain_secret(secret: &KeychainSecret) -> Result<String> {
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            &secret.service,
+            "-a",
+            &secret.account,
+            "-w",
+        ])
+        .output()
+        .context("启动 macOS security 命令失败")?;
+    if !output.status.success() {
+        bail!("macOS Keychain 未返回密码（状态：{}）", output.status);
+    }
+    let value = String::from_utf8(output.stdout).context("Keychain 密码不是有效 UTF-8")?;
+    let value = value.trim_end_matches(['\r', '\n']).to_owned();
+    if value.is_empty() {
+        bail!("macOS Keychain 返回了空密码");
+    }
+    Ok(value)
 }
 
 fn default_true() -> bool {
@@ -260,5 +345,68 @@ mod tests {
         }
         .resolve();
         assert!(result.unwrap_err().to_string().contains("workspace-write"));
+    }
+
+    #[test]
+    fn resolves_plain_and_keychain_codex_environment() {
+        let mut codex = CodexConfig::default();
+        codex
+            .environment
+            .insert("GITLAB_URL".into(), "https://gitlab.example.com".into());
+        codex.keychain_environment.insert(
+            "GITLAB_TOKEN".into(),
+            KeychainSecret {
+                service: "lark-codex-agent".into(),
+                account: "gitlab-token".into(),
+            },
+        );
+
+        let environment = codex
+            .resolve_environment_with(|secret| {
+                assert_eq!(secret.service, "lark-codex-agent");
+                assert_eq!(secret.account, "gitlab-token");
+                Ok("secret-from-keychain".into())
+            })
+            .unwrap();
+
+        assert_eq!(environment["GITLAB_URL"], "https://gitlab.example.com");
+        assert_eq!(environment["GITLAB_TOKEN"], "secret-from-keychain");
+    }
+
+    #[test]
+    fn rejects_duplicate_plain_and_keychain_environment() {
+        let dir = tempdir().unwrap();
+        let mut codex = CodexConfig::default();
+        codex
+            .environment
+            .insert("GITLAB_TOKEN".into(), "plain".into());
+        codex.keychain_environment.insert(
+            "GITLAB_TOKEN".into(),
+            KeychainSecret {
+                service: "lark-codex-agent".into(),
+                account: "gitlab-token".into(),
+            },
+        );
+        let result = Config {
+            lark: LarkConfig {
+                allowed_user_ids: vec!["ou_test".into()],
+                private_chat_only: true,
+                interactive_cards: false,
+                command: "lark-cli".into(),
+                approval_timeout_hours: 24,
+            },
+            codex,
+            runtime: RuntimeConfig::default(),
+            projects: HashMap::from([(
+                "demo".into(),
+                ProjectConfig {
+                    path: dir.path().into(),
+                    max_concurrent_tasks: 1,
+                },
+            )]),
+        }
+        .resolve();
+
+        assert!(result.unwrap_err().to_string().contains("不能同时配置"));
     }
 }

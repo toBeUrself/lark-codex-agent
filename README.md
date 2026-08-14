@@ -145,6 +145,35 @@ allow_session_approval = true
 
 Agent 不支持通过 Lark 永久修改 Codex execpolicy，也不会启用 `danger-full-access` 或绕过沙箱。
 
+### MCP 凭证与 macOS Keychain
+
+LaunchAgent 不会读取 `.zshrc`。需要环境变量的 MCP 服务可把 URL、用户名和开关等非敏感值放入配置：
+
+```toml
+[codex.environment]
+GITLAB_URL = "https://gitlab.example.com"
+GITLAB_TOKEN_TYPE = "private-token"
+JENKINS_URL = "https://jenkins.example.com"
+JENKINS_USERNAME = "your-name"
+```
+
+Token 使用 macOS Keychain 保存。以下命令会交互式提示输入密码，Token 不会出现在命令历史中：
+
+```bash
+security add-generic-password -U -s lark-codex-agent -a GITLAB_TOKEN -w
+security add-generic-password -U -s lark-codex-agent -a JENKINS_API_TOKEN -w
+```
+
+然后只在配置中记录 Keychain 条目标识：
+
+```toml
+[codex.keychain_environment]
+GITLAB_TOKEN = { service = "lark-codex-agent", account = "GITLAB_TOKEN" }
+JENKINS_API_TOKEN = { service = "lark-codex-agent", account = "JENKINS_API_TOKEN" }
+```
+
+Agent 启动时通过 `/usr/bin/security` 读取密码，并只注入 Codex App Server 子进程。密码不会写入配置、LaunchAgent plist 或日志。更新配置后需重新执行 `install --config ...`。
+
 ### 可选审批卡片
 
 默认使用文本审批。启用按钮卡片前，需要在 Lark 开发者后台为应用订阅回调事件 `card.action.trigger`，然后设置：
