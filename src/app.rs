@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     command::{HELP_TEXT, InboundCommand, parse_command},
     config::ResolvedConfig,
-    lark::{LarkMessageEvent, LarkMessenger, outbound_key},
+    lark::{LarkCardActionEvent, LarkMessageEvent, LarkMessenger, outbound_key},
     model::{PendingRequest, PendingRequestKind, Task, TaskStatus},
     rpc::{RpcClient, RpcEvent},
     store::Store,
@@ -25,6 +26,7 @@ pub struct Agent {
     outbound_sequence: u64,
     agent_messages: HashMap<String, String>,
     loaded_threads: HashSet<String>,
+    interactive_cards_enabled: bool,
 }
 
 impl Agent {
@@ -34,6 +36,7 @@ impl Agent {
         rpc: Arc<RpcClient>,
         messenger: LarkMessenger,
     ) -> Self {
+        let interactive_cards_enabled = config.raw.lark.interactive_cards;
         Self {
             config,
             store,
@@ -42,7 +45,126 @@ impl Agent {
             outbound_sequence: 0,
             agent_messages: HashMap::new(),
             loaded_threads: HashSet::new(),
+            interactive_cards_enabled,
         }
+    }
+
+    pub fn set_interactive_cards_enabled(&mut self, enabled: bool) {
+        self.interactive_cards_enabled = enabled;
+    }
+
+    pub async fn recover_tasks(&mut self) -> Result<usize> {
+        let tasks = self.store.list_recovery_tasks()?;
+        let mut recovered = 0;
+        for task in tasks {
+            match self.recover_task(&task).await {
+                Ok(()) => recovered += 1,
+                Err(error) => {
+                    error!(%error, task_id = task.display_id, "恢复任务失败");
+                    self.store.finish_task(
+                        &task.id,
+                        TaskStatus::Failed,
+                        Some(&format!("自动恢复失败：{error}")),
+                    )?;
+                    self.reply(
+                        &task.source_message_id,
+                        "recovery-failed",
+                        &format!(
+                            "任务 {} 自动恢复失败：{}\n可使用 /continue {} 重新继续",
+                            task.display_id, error, task.display_id
+                        ),
+                        &task.display_id,
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    async fn recover_task(&mut self, task: &Task) -> Result<()> {
+        let configured_cwd = self
+            .config
+            .projects
+            .get(&task.project_alias)
+            .context("任务项目已不在当前白名单")?;
+        if configured_cwd.to_string_lossy() != task.cwd {
+            bail!("任务目录与当前项目白名单不一致");
+        }
+        let thread_id = task
+            .thread_id
+            .as_deref()
+            .context("任务在创建 Codex thread 前中断，无法确认是否产生副作用")?;
+
+        let snapshot = self
+            .rpc
+            .request(
+                "thread/read",
+                json!({"threadId": thread_id, "includeTurns": true}),
+            )
+            .await?;
+        if let Some(message) = recovered_completion(&snapshot, task.turn_id.as_deref()) {
+            self.store
+                .finish_task(&task.id, TaskStatus::Completed, Some(&message))?;
+            self.reply(
+                &task.source_message_id,
+                "recovered-completed",
+                &format!(
+                    "任务 {} 在 Agent 重启前已完成，已恢复结果：\n\n{}",
+                    task.display_id, message
+                ),
+                &task.display_id,
+            )
+            .await;
+            return Ok(());
+        }
+
+        self.rpc
+            .request("thread/resume", json!({"threadId": thread_id}))
+            .await?;
+        self.loaded_threads.insert(thread_id.to_owned());
+        self.store.expire_pending_for_task(&task.id)?;
+
+        if let Some(turn_id) = task.turn_id.as_deref() {
+            let _ = self
+                .rpc
+                .request(
+                    "turn/interrupt",
+                    json!({"threadId": thread_id, "turnId": turn_id}),
+                )
+                .await;
+        }
+        let recovery_prompt = if task.turn_id.is_some() {
+            "上一次执行因本地 Agent 重启而中断。请基于当前对话和工作区状态继续完成原任务；先检查已有改动，避免重复有副作用的操作，然后完成剩余工作并运行必要验证。"
+        } else {
+            &task.prompt
+        };
+        let result = self
+            .rpc
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": [{"type":"text", "text": recovery_prompt}],
+                    "clientUserMessageId": format!("recovery-{}", Uuid::new_v4()),
+                }),
+            )
+            .await?;
+        let turn_id = required_string(&result, "/turn/id", "turn/start.turn.id")?;
+        self.store
+            .set_turn_and_status(&task.id, Some(&turn_id), TaskStatus::Running)?;
+        self.reply(
+            &task.source_message_id,
+            "recovered",
+            &format!("任务 {} 已在原 Codex thread 中自动恢复", task.display_id),
+            &task.display_id,
+        )
+        .await;
+        Ok(())
+    }
+
+    pub fn active_task_count(&self) -> Result<usize> {
+        self.store.active_count()
     }
 
     pub async fn handle_lark_message(&mut self, event: LarkMessageEvent) -> Result<()> {
@@ -92,6 +214,60 @@ impl Agent {
                 "command-failed",
                 &format!("指令处理失败：{error}"),
                 "NO-TASK",
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    pub async fn handle_card_action(&mut self, event: LarkCardActionEvent) -> Result<()> {
+        if event.action_tag != "button"
+            || !self
+                .config
+                .raw
+                .lark
+                .allowed_user_ids
+                .iter()
+                .any(|id| id == &event.operator_id)
+        {
+            return Ok(());
+        }
+        if !self
+            .store
+            .mark_message_consumed(&event.event_id, &event.operator_id)?
+        {
+            info!(event_id = event.event_id, "忽略重复卡片回调");
+            return Ok(());
+        }
+        let action: ApprovalCardAction =
+            serde_json::from_str(&event.action_value).context("审批卡片 action_value 无效")?;
+        let synthetic_event = LarkMessageEvent {
+            message_id: event.message_id.clone(),
+            sender_id: event.operator_id,
+            sender_type: "user".into(),
+            chat_id: event.chat_id,
+            chat_type: "p2p".into(),
+            message_type: "interactive".into(),
+            content: String::new(),
+            reply_to: None,
+        };
+        let result = match action.action.as_str() {
+            "approve" => {
+                self.resolve_approval(&synthetic_event, &action.task_id, true, action.session)
+                    .await
+            }
+            "deny" => {
+                self.resolve_approval(&synthetic_event, &action.task_id, false, false)
+                    .await
+            }
+            _ => bail!("不支持的审批卡片动作"),
+        };
+        if let Err(error) = result {
+            self.reply(
+                &event.message_id,
+                "card-action-failed",
+                &format!("卡片操作失败：{error}"),
+                &action.task_id,
             )
             .await;
         }
@@ -484,8 +660,12 @@ impl Agent {
             },
         )?;
         let text = format_pending_request(&task, &request);
-        self.reply(&task.source_message_id, "pending", &text, &task.display_id)
-            .await;
+        if kind == PendingRequestKind::UserInput || !self.interactive_cards_enabled {
+            self.reply(&task.source_message_id, "pending", &text, &task.display_id)
+                .await;
+        } else {
+            self.reply_approval_card(&task, &request, &text).await;
+        }
         Ok(())
     }
 
@@ -576,6 +756,43 @@ impl Agent {
             error!(%error, message_id, "发送 Lark 回复失败");
         }
     }
+
+    async fn reply_approval_card(
+        &mut self,
+        task: &Task,
+        request: &PendingRequest,
+        fallback_text: &str,
+    ) {
+        self.outbound_sequence += 1;
+        let key = outbound_key(&task.display_id, "approval-card", self.outbound_sequence);
+        let card = approval_card(
+            task,
+            request,
+            self.config.raw.runtime.allow_session_approval,
+        );
+        if let Err(error) = self
+            .messenger
+            .reply_card(&task.source_message_id, &card, &key)
+            .await
+        {
+            warn!(%error, task_id = task.display_id, "发送审批卡片失败，降级为文本");
+            self.reply(
+                &task.source_message_id,
+                "pending-fallback",
+                fallback_text,
+                &task.display_id,
+            )
+            .await;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalCardAction {
+    action: String,
+    task_id: String,
+    #[serde(default)]
+    session: bool,
 }
 
 fn required_string(value: &Value, pointer: &str, label: &str) -> Result<String> {
@@ -584,6 +801,27 @@ fn required_string(value: &Value, pointer: &str, label: &str) -> Result<String> 
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("App Server 响应缺少 {label}：{value}"))
+}
+
+fn recovered_completion(snapshot: &Value, expected_turn_id: Option<&str>) -> Option<String> {
+    let turns = snapshot.pointer("/thread/turns")?.as_array()?;
+    let turn = match expected_turn_id {
+        Some(expected) => turns
+            .iter()
+            .find(|turn| turn["id"].as_str() == Some(expected))?,
+        None => turns.last()?,
+    };
+    if turn["status"].as_str() != Some("completed") {
+        return None;
+    }
+    turn["items"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|item| item["type"].as_str() == Some("agentMessage"))?
+        .get("text")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn approval_response(request: &PendingRequest, accept: bool, session: bool) -> Result<Value> {
@@ -666,6 +904,154 @@ fn format_pending_request(task: &Task, request: &PendingRequest) -> String {
     }
 }
 
+fn approval_card(task: &Task, request: &PendingRequest, allow_session: bool) -> Value {
+    let detail = escape_card_markdown(&approval_card_detail(task, request));
+    let callback = |action: &str, session: bool| {
+        json!({
+            "type": "callback",
+            "value": {
+                "action": action,
+                "task_id": task.display_id,
+                "session": session
+            }
+        })
+    };
+    let mut columns = vec![json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "elements": [{
+            "tag": "button",
+            "text": {"tag":"plain_text", "content":"允许一次"},
+            "type": "primary_filled",
+            "width": "fill",
+            "behaviors": [callback("approve", false)]
+        }]
+    })];
+    if allow_session {
+        columns.push(json!({
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [{
+                "tag": "button",
+                "text": {"tag":"plain_text", "content":"本会话允许"},
+                "type": "default",
+                "width": "fill",
+                "behaviors": [callback("approve", true)]
+            }]
+        }));
+    }
+    columns.push(json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 1,
+        "elements": [{
+            "tag": "button",
+            "text": {"tag":"plain_text", "content":"拒绝"},
+            "type": "danger",
+            "width": "fill",
+            "behaviors": [callback("deny", false)],
+            "confirm": {
+                "title": {"tag":"plain_text", "content":"确认拒绝"},
+                "text": {"tag":"plain_text", "content":"Codex 将不会执行这项操作。"}
+            }
+        }]
+    }));
+    json!({
+        "schema": "2.0",
+        "config": {
+            "update_multi": true,
+            "width_mode": "default",
+            "enable_forward": false,
+            "summary": {"content": format!("任务 {} 等待审批", task.display_id)}
+        },
+        "header": {
+            "title": {"tag":"plain_text", "content":"Codex 操作审批"},
+            "subtitle": {"tag":"plain_text", "content": format!("{} · {}", task.display_id, task.project_alias)},
+            "template": "default",
+            "icon": {"tag":"standard_icon", "token":"approval_colorful"},
+            "text_tag_list": [{
+                "tag":"text_tag",
+                "text":{"tag":"plain_text", "content":"待处理"},
+                "color":"yellow"
+            }]
+        },
+        "body": {
+            "direction":"vertical",
+            "padding":"12px 12px 20px 12px",
+            "vertical_spacing":"12px",
+            "elements":[
+                {
+                    "tag":"column_set",
+                    "flex_mode":"none",
+                    "columns":[{
+                        "tag":"column",
+                        "width":"weighted",
+                        "weight":1,
+                        "background_style":"grey-50",
+                        "padding":"12px",
+                        "vertical_spacing":"4px",
+                        "elements":[{
+                            "tag":"markdown",
+                            "content": format!("**请确认以下操作**\n{}", detail)
+                        }]
+                    }]
+                },
+                {
+                    "tag":"column_set",
+                    "flex_mode":"none",
+                    "horizontal_spacing":"8px",
+                    "columns": columns
+                }
+            ]
+        }
+    })
+}
+
+fn approval_card_detail(task: &Task, request: &PendingRequest) -> String {
+    match request.kind {
+        PendingRequestKind::CommandApproval => format!(
+            "类型：执行命令\n目录：{}\n原因：{}\n命令：{}",
+            request.params["cwd"].as_str().unwrap_or(&task.cwd),
+            request.params["reason"].as_str().unwrap_or("未提供"),
+            request.params["command"].as_str().unwrap_or("未提供")
+        ),
+        PendingRequestKind::FileApproval => format!(
+            "类型：修改文件\n原因：{}\n授权根目录：{}",
+            request.params["reason"].as_str().unwrap_or("未提供"),
+            request.params["grantRoot"].as_str().unwrap_or("未提供")
+        ),
+        PendingRequestKind::PermissionsApproval => format!(
+            "类型：额外权限\n目录：{}\n原因：{}\n权限：{}",
+            request.params["cwd"].as_str().unwrap_or(&task.cwd),
+            request.params["reason"].as_str().unwrap_or("未提供"),
+            request.params.get("permissions").unwrap_or(&Value::Null)
+        ),
+        PendingRequestKind::UserInput => "类型：问题回答".into(),
+    }
+}
+
+fn escape_card_markdown(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '&' => "&amp;".to_owned(),
+            '<' => "&#60;".to_owned(),
+            '>' => "&#62;".to_owned(),
+            '*' => "&#42;".to_owned(),
+            '~' => "&#126;".to_owned(),
+            '[' => "&#91;".to_owned(),
+            ']' => "&#93;".to_owned(),
+            '(' => "&#40;".to_owned(),
+            ')' => "&#41;".to_owned(),
+            '#' => "&#35;".to_owned(),
+            '_' => "&#95;".to_owned(),
+            _ => character.to_string(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +1072,62 @@ mod tests {
             approval_response(&request, false, false).unwrap(),
             json!({"permissions":{},"scope":"turn"})
         );
+    }
+
+    #[test]
+    fn recovers_final_message_from_completed_turn() {
+        let snapshot = json!({"thread":{"turns":[
+            {"id":"turn-1","status":"completed","items":[
+                {"type":"agentMessage","text":"done"}
+            ]}
+        ]}});
+        assert_eq!(
+            recovered_completion(&snapshot, Some("turn-1")).as_deref(),
+            Some("done")
+        );
+        assert!(recovered_completion(&snapshot, Some("missing")).is_none());
+
+        let running = json!({"thread":{"turns":[
+            {"id":"turn-1","status":"inProgress","items":[]}
+        ]}});
+        assert!(recovered_completion(&running, Some("turn-1")).is_none());
+    }
+
+    #[test]
+    fn approval_card_contains_scoped_callback_actions() {
+        let task = Task {
+            id: "task-1".into(),
+            display_id: "LC-ABC123".into(),
+            owner_open_id: "ou_owner".into(),
+            source_message_id: "om_source".into(),
+            chat_id: "oc_chat".into(),
+            project_alias: "demo".into(),
+            cwd: "/tmp/demo".into(),
+            thread_id: Some("thread-1".into()),
+            turn_id: Some("turn-1".into()),
+            status: TaskStatus::WaitingApproval,
+            prompt: "work".into(),
+            final_message: None,
+        };
+        let request = PendingRequest {
+            rpc_id: json!(1),
+            task_id: task.id.clone(),
+            kind: PendingRequestKind::CommandApproval,
+            params: json!({"command":"echo *", "cwd":"/tmp/demo"}),
+        };
+        let card = approval_card(&task, &request, true);
+        assert_eq!(card["schema"], "2.0");
+        let buttons = card.pointer("/body/elements/1/columns").unwrap();
+        assert_eq!(buttons.as_array().unwrap().len(), 3);
+        assert_eq!(
+            buttons[0]["elements"][0]["behaviors"][0]["value"]["task_id"],
+            "LC-ABC123"
+        );
+        let content = card
+            .pointer("/body/elements/0/columns/0/elements/0/content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(content.contains("echo &#42;"));
     }
 }

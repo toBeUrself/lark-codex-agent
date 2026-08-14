@@ -1,6 +1,7 @@
 [lark]
 allowed_user_ids = ["ou_replace_with_your_open_id"]
 private_chat_only = true
+interactive_cards = false # 启用前需在 Lark 开发者后台订阅 card.action.trigger
 # command = "/path/to/lark-cli" # 默认从 PATH 查找 lark-cli
 approval_timeout_hours = 24
 

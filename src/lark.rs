@@ -2,6 +2,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -23,11 +24,28 @@ pub struct LarkMessageEvent {
     pub reply_to: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct LarkCardActionEvent {
+    pub event_id: String,
+    pub operator_id: String,
+    pub message_id: String,
+    pub chat_id: String,
+    pub action_tag: String,
+    pub action_value: String,
+}
+
 #[derive(Debug)]
 pub enum LarkStreamEvent {
     Message(LarkMessageEvent),
+    CardAction(LarkCardActionEvent),
     InvalidLine(String),
     Exited,
+}
+
+#[derive(Clone, Copy)]
+enum EventKind {
+    Message,
+    CardAction,
 }
 
 pub struct LarkConsumer {
@@ -37,8 +55,22 @@ pub struct LarkConsumer {
 
 impl LarkConsumer {
     pub async fn start(command: &Path) -> Result<(Self, mpsc::Receiver<LarkStreamEvent>)> {
+        Self::start_event(command, "im.message.receive_v1", EventKind::Message).await
+    }
+
+    pub async fn start_card_actions(
+        command: &Path,
+    ) -> Result<(Self, mpsc::Receiver<LarkStreamEvent>)> {
+        Self::start_event(command, "card.action.trigger", EventKind::CardAction).await
+    }
+
+    async fn start_event(
+        command: &Path,
+        event_key: &str,
+        event_kind: EventKind,
+    ) -> Result<(Self, mpsc::Receiver<LarkStreamEvent>)> {
         let mut child = Command::new(command)
-            .args(["event", "consume", "im.message.receive_v1", "--as", "bot"])
+            .args(["event", "consume", event_key, "--as", "bot"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -55,8 +87,14 @@ impl LarkConsumer {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let event = match serde_json::from_str(&line) {
-                    Ok(event) => LarkStreamEvent::Message(event),
+                let event = match event_kind {
+                    EventKind::Message => serde_json::from_str(&line).map(LarkStreamEvent::Message),
+                    EventKind::CardAction => {
+                        serde_json::from_str(&line).map(LarkStreamEvent::CardAction)
+                    }
+                };
+                let event = match event {
+                    Ok(event) => event,
                     Err(_) => LarkStreamEvent::InvalidLine(line),
                 };
                 if stdout_events.send(event).await.is_err() {
@@ -145,6 +183,44 @@ impl LarkMessenger {
         }
         Ok(())
     }
+
+    pub async fn reply_card(
+        &self,
+        message_id: &str,
+        card: &Value,
+        idempotency_key: &str,
+    ) -> Result<()> {
+        let content = serde_json::to_string(card)?;
+        let output = Command::new(&self.command)
+            .args([
+                "im",
+                "+messages-reply",
+                "--as",
+                "bot",
+                "--message-id",
+                message_id,
+                "--msg-type",
+                "interactive",
+                "--content",
+                &content,
+                "--idempotency-key",
+                idempotency_key,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .with_context(|| format!("启动 Lark 卡片回复失败：{}", self.command.display()))?;
+        if !output.status.success() {
+            bail!(
+                "Lark 卡片回复失败（{}）：{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
 }
 
 pub fn outbound_key(task_id: &str, kind: &str, sequence: u64) -> String {
@@ -173,5 +249,11 @@ mod tests {
         .unwrap();
         assert_eq!(event.content, "/help");
         assert!(outbound_key(&"x".repeat(60), "status", 1).chars().count() <= 50);
+
+        let action: LarkCardActionEvent = serde_json::from_str(
+            r#"{"event_id":"evt_1","operator_id":"ou_1","message_id":"om_1","chat_id":"oc_1","action_tag":"button","action_value":"{\"action\":\"approve\",\"task_id\":\"LC-1\"}"}"#,
+        )
+        .unwrap();
+        assert_eq!(action.action_tag, "button");
     }
 }

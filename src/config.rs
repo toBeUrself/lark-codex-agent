@@ -24,6 +24,8 @@ pub struct LarkConfig {
     pub allowed_user_ids: Vec<String>,
     #[serde(default = "default_true")]
     pub private_chat_only: bool,
+    #[serde(default)]
+    pub interactive_cards: bool,
     #[serde(default = "default_lark_command")]
     pub command: PathBuf,
     #[serde(default = "default_approval_timeout")]
@@ -213,6 +215,7 @@ mod tests {
             lark: LarkConfig {
                 allowed_user_ids: vec!["ou_test".into()],
                 private_chat_only: true,
+                interactive_cards: false,
                 command: "lark-cli".into(),
                 approval_timeout_hours: 24,
             },
@@ -247,6 +250,7 @@ mod tests {
             lark: LarkConfig {
                 allowed_user_ids: vec!["ou_test".into()],
                 private_chat_only: true,
+                interactive_cards: false,
                 command: "lark-cli".into(),
                 approval_timeout_hours: 24,
             },

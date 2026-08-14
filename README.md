@@ -10,8 +10,10 @@
 - 命令、文件、额外权限审批和 Codex 追问
 - SQLite 任务状态、待审批请求和入站消息幂等
 - 同项目写任务互斥与全局并发限制
+- LaunchAgent 常驻、崩溃恢复、单实例保护和活跃任务防睡眠
+- 每日滚动日志与可选的 Lark 审批交互卡片
 
-已实现 LaunchAgent 安装与管理；进程内部自动重连、睡眠抑制和 Lark 交互卡片仍属于后续阶段。
+当前异常恢复由 LaunchAgent 重启整个 Agent 完成；子进程内部无缝重连仍属于后续增强。
 
 ## 前置条件
 
@@ -112,11 +114,15 @@ cargo build --release
 日志保存在：
 
 ```text
-~/Library/Logs/lark-codex-agent/agent.log
-~/Library/Logs/lark-codex-agent/agent.error.log
+~/Library/Logs/lark-codex-agent/agent.YYYY-MM-DD.log
+~/Library/Logs/lark-codex-agent/launcher.error.log
 ```
 
-服务会在用户登录时启动；Lark listener 或 Codex App Server 意外退出时，进程以失败状态结束，LaunchAgent 会限速后重新拉起。`uninstall` 只删除 plist 和已安装的二进制，保留配置、数据库及日志。
+应用日志按天滚动并保留最近 7 份。`service-status` 同时显示 launchd 状态、任务状态统计和最近启动错误。
+
+服务会在用户登录时启动；Lark listener 或 Codex App Server 意外退出时，进程以失败状态结束，LaunchAgent 会限速后重新拉起。重启后 Agent 会读取原 Codex thread：已完成的 turn 补发结果，未完成的 turn 在检查现有工作区状态后继续。`uninstall` 只删除 plist 和已安装的二进制，保留配置、数据库及日志。
+
+当 `prevent_sleep_while_running = true` 时，Agent 仅在存在活跃任务期间运行 `caffeinate -i`。同一数据目录由内核文件锁保护，不能同时启动两个 Agent 实例。
 
 修改源配置或升级二进制后，请重新执行 `install --config ...`。所有 `launchctl` 管理命令都必须在真实 macOS 用户会话中运行，以便 `lark-cli` 访问 Keychain。
 
@@ -138,6 +144,17 @@ allow_session_approval = true
 ```
 
 Agent 不支持通过 Lark 永久修改 Codex execpolicy，也不会启用 `danger-full-access` 或绕过沙箱。
+
+### 可选审批卡片
+
+默认使用文本审批。启用按钮卡片前，需要在 Lark 开发者后台为应用订阅回调事件 `card.action.trigger`，然后设置：
+
+```toml
+[lark]
+interactive_cards = true
+```
+
+重启 Agent 后，命令、文件和额外权限审批会显示“允许一次”“拒绝”按钮；当 `allow_session_approval = true` 时还会显示“本会话允许”。回调监听不可用时会自动降级为文本审批。按钮回调仍会校验白名单用户、任务所有者、事件幂等和当前待审批请求。
 
 ## 本地数据
 

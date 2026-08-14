@@ -153,11 +153,44 @@ impl Store {
         Ok(count as usize)
     }
 
+    pub fn task_status_counts(&self) -> Result<Vec<(String, usize)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status ORDER BY status")?;
+        let counts = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(counts)
+    }
+
     pub fn mark_active_tasks_for_recovery(&self) -> Result<usize> {
         let changed = self.connection.execute(
             "UPDATE tasks SET status='recovery_required', updated_at=unixepoch()
              WHERE status IN ('queued','starting','running','waiting_approval','waiting_input')",
             [],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_recovery_tasks(&self) -> Result<Vec<Task>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, display_id, owner_open_id, source_message_id, chat_id,
+                    project_alias, cwd, thread_id, turn_id, status, prompt, final_message
+               FROM tasks WHERE status='recovery_required' ORDER BY created_at",
+        )?;
+        let tasks = statement
+            .query_map([], task_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(tasks)
+    }
+
+    pub fn expire_pending_for_task(&self, task_id: &str) -> Result<usize> {
+        let changed = self.connection.execute(
+            "UPDATE pending_requests SET status='expired_after_restart', resolved_at=unixepoch()
+             WHERE task_id=?1 AND status='pending'",
+            [task_id],
         )?;
         Ok(changed)
     }
@@ -341,5 +374,21 @@ mod tests {
             store.get_task("LC-ABC123").unwrap().unwrap().status,
             TaskStatus::RecoveryRequired
         );
+        assert_eq!(store.list_recovery_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expires_pending_requests_after_restart() {
+        let store = Store::in_memory().unwrap();
+        store.insert_task(&task()).unwrap();
+        let pending = PendingRequest {
+            rpc_id: json!(9),
+            task_id: "uuid-1".into(),
+            kind: PendingRequestKind::CommandApproval,
+            params: json!({}),
+        };
+        store.insert_pending(&pending).unwrap();
+        assert_eq!(store.expire_pending_for_task("uuid-1").unwrap(), 1);
+        assert!(store.next_pending("uuid-1").unwrap().is_none());
     }
 }

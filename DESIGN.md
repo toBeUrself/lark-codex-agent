@@ -210,6 +210,7 @@ MVP 复用 `lark-cli`，不直接引入 Lark SDK：
 [lark]
 allowed_user_ids = ["ou_xxx"]
 private_chat_only = true
+interactive_cards = false
 approval_timeout_hours = 24
 
 [codex]
@@ -222,7 +223,6 @@ model = "" # 空值表示沿用本机 Codex 默认值
 [runtime]
 max_concurrent_tasks = 2
 prevent_sleep_while_running = true
-log_retention_days = 30
 
 [projects.thanos]
 path = "/Users/your-name/Projects/example-api"
@@ -449,7 +449,7 @@ stateDiagram-v2
 
 ### 11.4 Mac 睡眠和网络中断
 
-- 活跃任务期间运行 `caffeinate -w <agent_pid>` 或持有等价电源断言。
+- 活跃任务期间运行 `caffeinate -i`，任务全部结束后释放电源断言。
 - 网络中断时保留任务状态并重连，不重建任务。
 - Mac 合盖通常仍会睡眠；需要长期可靠运行时应接电并保持开盖，或迁移到常在线 Mac/服务器。
 
@@ -483,7 +483,8 @@ Lark 消息属于远程输入，即使来自白名单用户也不能直接拼接
 
 本地日志目录：`~/Library/Logs/lark-codex-agent/`。
 
-- `agent.log`：生命周期、重连、任务状态，不记录完整 secret。
+- `agent.YYYY-MM-DD.log`：生命周期、恢复、任务状态，按天滚动并保留 7 份，不记录完整 secret。
+- `launcher.error.log`：进程进入 tracing 初始化前的启动错误。
 - `tasks/<task_id>.jsonl`：Codex 结构化事件。
 - `lark-cli.stderr.log`：Lark 消费诊断和丢事件警告。
 - `app-server.stderr.log`：App Server 诊断。
@@ -528,13 +529,13 @@ MVP 通过 `lark-codex-agent status` 输出；后续可增加本地 loopback hea
 ### 阶段二：长期运行
 
 - LaunchAgent 内置安装、卸载、启动、停止和状态检查命令
-- 崩溃恢复、退避重连、caffeinate
+- 崩溃恢复、caffeinate、单实例保护和日志轮转
 - 多项目并行与同项目互斥
 - `/continue`、`/cancel`、状态摘要
 
 ### 阶段三：交互体验
 
-- Lark 审批卡片与 `card.action.trigger`
+- 可选的 Lark 审批卡片与 `card.action.trigger`，不可用时降级文本
 - 允许一次、会话允许、拒绝、取消按钮
 - 计划/进度节流通知
 - 大日志作为文件回传

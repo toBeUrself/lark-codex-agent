@@ -1,4 +1,8 @@
-use std::{fs, io::IsTerminal, path::PathBuf};
+use std::{
+    fs,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -8,9 +12,11 @@ use lark_codex_agent::{
     lark::{LarkConsumer, LarkMessenger, LarkStreamEvent},
     launchd,
     rpc::RpcClient,
+    runtime::{InstanceGuard, SleepGuard},
     store::Store,
 };
 use tracing::{error, info, warn};
+use tracing_appender::{non_blocking::WorkerGuard, rolling};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -36,6 +42,9 @@ enum Command {
     Run {
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Write daily rolling logs to this directory.
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
     },
     /// Install the per-user macOS LaunchAgent and start it.
     Install {
@@ -57,12 +66,8 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_target(false)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
     let args = Args::parse();
+    let _logging_guard = init_tracing(command_log_dir(&args.command))?;
     match args.command {
         Command::CheckConfig { config } => {
             let path = config.unwrap_or_else(default_config_path);
@@ -116,7 +121,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Run { config } => run(config.unwrap_or_else(default_config_path)).await,
+        Command::Run { config, .. } => run(config.unwrap_or_else(default_config_path)).await,
         Command::Install { config, no_start } => {
             let source = config.unwrap_or_else(default_config_path);
             let paths = launchd::install(&source, !no_start)?;
@@ -124,7 +129,7 @@ async fn main() -> Result<()> {
                 "LaunchAgent 已安装：{}\n配置：{}\n日志：{}",
                 paths.plist.display(),
                 paths.config.display(),
-                paths.stdout_log.display()
+                paths.log_dir.display()
             );
             Ok(())
         }
@@ -147,10 +152,50 @@ async fn main() -> Result<()> {
             println!(
                 "LaunchAgent 已卸载；配置和数据库保留在 {}；日志保留在 {}",
                 paths.data_dir.display(),
-                paths.stdout_log.parent().context("日志目录无效")?.display()
+                paths.log_dir.display()
             );
             Ok(())
         }
+    }
+}
+
+fn command_log_dir(command: &Command) -> Option<&Path> {
+    match command {
+        Command::Run {
+            log_dir: Some(path),
+            ..
+        } => Some(path),
+        _ => None,
+    }
+}
+
+fn init_tracing(log_dir: Option<&Path>) -> Result<Option<WorkerGuard>> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if let Some(log_dir) = log_dir {
+        fs::create_dir_all(log_dir)
+            .with_context(|| format!("创建日志目录失败：{}", log_dir.display()))?;
+        let appender = rolling::Builder::new()
+            .rotation(rolling::Rotation::DAILY)
+            .filename_prefix("agent")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(log_dir)
+            .context("创建滚动日志失败")?;
+        let (writer, guard) = tracing_appender::non_blocking(appender);
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+        Ok(Some(guard))
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(std::io::stderr().is_terminal())
+            .init();
+        Ok(None)
     }
 }
 
@@ -162,6 +207,8 @@ async fn run(config_path: PathBuf) -> Result<()> {
             config.raw.runtime.data_dir.display()
         )
     })?;
+    let _instance_guard = InstanceGuard::acquire(&config.raw.runtime.data_dir)?;
+    let prevent_sleep = config.raw.runtime.prevent_sleep_while_running;
     let store = Store::open(&config.raw.runtime.data_dir.join("agent.db"))?;
     let recovery_count = store.mark_active_tasks_for_recovery()?;
     if recovery_count > 0 {
@@ -170,10 +217,30 @@ async fn run(config_path: PathBuf) -> Result<()> {
             "发现上次运行遗留的活跃任务，已标记为需要恢复"
         );
     }
-    let messenger = LarkMessenger::new(config.raw.lark.command.clone());
+    let lark_command = config.raw.lark.command.clone();
+    let interactive_cards = config.raw.lark.interactive_cards;
+    let messenger = LarkMessenger::new(lark_command.clone());
     let (rpc, mut rpc_events) = RpcClient::start(&config.raw.codex.command).await?;
-    let (consumer, mut lark_events) = LarkConsumer::start(&config.raw.lark.command).await?;
     let mut agent = Agent::new(config, store, rpc, messenger);
+    let recovered = agent.recover_tasks().await?;
+    if recovered > 0 {
+        info!(recovered, "已处理需要恢复的任务");
+    }
+    let mut sleep_guard = SleepGuard::new(prevent_sleep);
+    sleep_guard.sync(agent.active_task_count()? > 0).await?;
+    let (consumer, mut lark_events) = LarkConsumer::start(&lark_command).await?;
+    let (mut card_consumer, mut card_events) = if interactive_cards {
+        match LarkConsumer::start_card_actions(&lark_command).await {
+            Ok((consumer, events)) => (Some(consumer), Some(events)),
+            Err(error) => {
+                warn!(%error, "Lark 卡片回调监听不可用，已降级为文本审批");
+                agent.set_interactive_cards_enabled(false);
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
     info!("Lark Codex Agent 已启动");
 
     let failure = loop {
@@ -184,10 +251,32 @@ async fn run(config_path: PathBuf) -> Result<()> {
                         error!(%error, "处理 Lark 消息失败");
                     }
                 }
+                Some(LarkStreamEvent::CardAction(action)) => {
+                    if let Err(error) = agent.handle_card_action(action).await {
+                        error!(%error, "处理 Lark 卡片回调失败");
+                    }
+                }
                 Some(LarkStreamEvent::InvalidLine(line)) => warn!(line, "忽略无效 Lark 事件"),
                 Some(LarkStreamEvent::Exited) | None => {
                     error!("Lark 消息监听已退出");
                     break Some(anyhow!("Lark 消息监听意外退出"));
+                }
+            },
+            event = receive_optional_lark_event(&mut card_events), if card_events.is_some() => match event {
+                Some(LarkStreamEvent::CardAction(action)) => {
+                    if let Err(error) = agent.handle_card_action(action).await {
+                        error!(%error, "处理 Lark 卡片回调失败");
+                    }
+                }
+                Some(LarkStreamEvent::Message(message)) => {
+                    if let Err(error) = agent.handle_lark_message(message).await {
+                        error!(%error, "处理 Lark 消息失败");
+                    }
+                }
+                Some(LarkStreamEvent::InvalidLine(line)) => warn!(line, "忽略无效卡片事件"),
+                Some(LarkStreamEvent::Exited) | None => {
+                    error!("Lark 卡片回调监听已退出");
+                    break Some(anyhow!("Lark 卡片回调监听意外退出"));
                 }
             },
             event = rpc_events.recv() => match event {
@@ -207,10 +296,24 @@ async fn run(config_path: PathBuf) -> Result<()> {
                 break None;
             }
         }
+        sleep_guard.sync(agent.active_task_count()? > 0).await?;
     };
+    sleep_guard.shutdown().await?;
+    if let Some(consumer) = card_consumer.take() {
+        consumer.shutdown().await?;
+    }
     consumer.shutdown().await?;
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+async fn receive_optional_lark_event(
+    receiver: &mut Option<tokio::sync::mpsc::Receiver<LarkStreamEvent>>,
+) -> Option<LarkStreamEvent> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }

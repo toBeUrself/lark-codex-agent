@@ -5,4 +5,5 @@ pub mod lark;
 pub mod launchd;
 pub mod model;
 pub mod rpc;
+pub mod runtime;
 pub mod store;

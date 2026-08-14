@@ -15,6 +15,7 @@ pub const LABEL: &str = "com.local.lark-codex-agent";
 #[derive(Debug, Clone)]
 pub struct ServicePaths {
     pub data_dir: PathBuf,
+    pub log_dir: PathBuf,
     pub binary: PathBuf,
     pub config: PathBuf,
     pub plist: PathBuf,
@@ -36,8 +37,9 @@ impl ServicePaths {
             plist: home
                 .join("Library/LaunchAgents")
                 .join(format!("{LABEL}.plist")),
-            stdout_log: log_dir.join("agent.log"),
-            stderr_log: log_dir.join("agent.error.log"),
+            stdout_log: log_dir.join("launcher.log"),
+            stderr_log: log_dir.join("launcher.error.log"),
+            log_dir,
             data_dir,
         })
     }
@@ -49,6 +51,8 @@ pub fn install(config_source: &Path, start_now: bool) -> Result<ServicePaths> {
     if is_loaded()? {
         run_launchctl(["bootout", &service_target()?])?;
     }
+    rotate_file(&paths.stdout_log, 5 * 1024 * 1024, 3)?;
+    rotate_file(&paths.stderr_log, 5 * 1024 * 1024, 3)?;
     let current_exe = std::env::current_exe()
         .context("无法确定当前可执行文件")?
         .canonicalize()
@@ -132,12 +136,31 @@ pub fn status_text() -> Result<String> {
     } else {
         "未安装".to_owned()
     };
-    Ok(format!(
-        "服务：{LABEL}\n状态：{state}\n配置：{}\n标准日志：{}\n错误日志：{}",
+    let mut text = format!(
+        "服务：{LABEL}\n状态：{state}\n配置：{}\n应用日志：{}\n启动错误：{}",
         paths.config.display(),
-        paths.stdout_log.display(),
+        paths.log_dir.display(),
         paths.stderr_log.display()
-    ))
+    );
+    if let Ok(config) = Config::load(&paths.config) {
+        let database = config.raw.runtime.data_dir.join("agent.db");
+        if database.is_file()
+            && let Ok(store) = crate::store::Store::open(&database)
+            && let Ok(counts) = store.task_status_counts()
+            && !counts.is_empty()
+        {
+            let summary = counts
+                .into_iter()
+                .map(|(status, count)| format!("{status}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("\n任务统计：{summary}"));
+        }
+    }
+    if let Some(error) = last_nonempty_line(&paths.stderr_log)? {
+        text.push_str(&format!("\n最近启动错误：{error}"));
+    }
+    Ok(text)
 }
 
 fn copy_if_different(source: &Path, destination: &Path) -> Result<()> {
@@ -161,6 +184,50 @@ fn remove_if_exists(path: &Path) -> Result<()> {
         fs::remove_file(path).with_context(|| format!("删除文件失败：{}", path.display()))?;
     }
     Ok(())
+}
+
+fn rotate_file(path: &Path, max_bytes: u64, backups: usize) -> Result<()> {
+    if backups == 0 || !path.is_file() || fs::metadata(path)?.len() < max_bytes {
+        return Ok(());
+    }
+    let oldest = path.with_extension(format!(
+        "{}.{}",
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("log"),
+        backups
+    ));
+    remove_if_exists(&oldest)?;
+    for index in (1..backups).rev() {
+        let source = numbered_log_path(path, index);
+        if source.exists() {
+            fs::rename(&source, numbered_log_path(path, index + 1))?;
+        }
+    }
+    fs::rename(path, numbered_log_path(path, 1))?;
+    Ok(())
+}
+
+fn numbered_log_path(path: &Path, index: usize) -> PathBuf {
+    path.with_extension(format!(
+        "{}.{}",
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("log"),
+        index
+    ))
+}
+
+fn last_nonempty_line(path: &Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)?;
+    Ok(content
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.chars().take(500).collect()))
 }
 
 fn user_domain() -> Result<String> {
@@ -238,6 +305,7 @@ fn render_plist(paths: &ServicePaths, service_path: &str) -> String {
     let working_directory = xml_escape(&paths.data_dir.to_string_lossy());
     let stdout_log = xml_escape(&paths.stdout_log.to_string_lossy());
     let stderr_log = xml_escape(&paths.stderr_log.to_string_lossy());
+    let log_dir = xml_escape(&paths.log_dir.to_string_lossy());
     let service_path = xml_escape(service_path);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -252,6 +320,8 @@ fn render_plist(paths: &ServicePaths, service_path: &str) -> String {
         <string>run</string>
         <string>--config</string>
         <string>{config}</string>
+        <string>--log-dir</string>
+        <string>{log_dir}</string>
     </array>
     <key>WorkingDirectory</key>
     <string>{working_directory}</string>
@@ -302,6 +372,7 @@ mod tests {
     fn plist_contains_required_launchd_settings_and_escaped_paths() {
         let paths = ServicePaths {
             data_dir: "/tmp/a&b".into(),
+            log_dir: "/tmp/a&b/logs".into(),
             binary: "/tmp/a&b/agent".into(),
             config: "/tmp/a&b/config.toml".into(),
             plist: "/tmp/agent.plist".into(),
@@ -328,5 +399,18 @@ mod tests {
         assert_eq!(entries[0], PathBuf::from("/custom/codex/bin"));
         assert_eq!(entries[1], PathBuf::from("/custom/lark/bin"));
         assert!(entries.contains(&PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn rotates_large_launcher_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launcher.error.log");
+        fs::write(&log, "first\n").unwrap();
+        rotate_file(&log, 1, 2).unwrap();
+        assert!(!log.exists());
+        assert_eq!(
+            fs::read_to_string(numbered_log_path(&log, 1)).unwrap(),
+            "first\n"
+        );
     }
 }
