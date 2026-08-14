@@ -1,0 +1,27 @@
+[lark]
+allowed_user_ids = ["ou_replace_with_your_open_id"]
+private_chat_only = true
+# command = "/path/to/lark-cli" # 默认从 PATH 查找 lark-cli
+approval_timeout_hours = 24
+
+[codex]
+# command = "/path/to/codex" # 默认从 PATH 查找 codex
+approval_policy = "on-request"
+sandbox = "workspace-write"
+approvals_reviewer = "user"
+# model = "" # 不配置时沿用本机 Codex 默认模型
+
+[runtime]
+max_concurrent_tasks = 1
+allow_session_approval = false
+prevent_sleep_while_running = true
+# data_dir = "/path/to/lark-codex-agent-data" # 不配置时使用系统数据目录
+
+[projects.example]
+path = "/path/to/your/project"
+max_concurrent_tasks = 1
+
+# 按需继续添加项目：
+# [projects.another-project]
+# path = "/path/to/another/project"
+# max_concurrent_tasks = 1

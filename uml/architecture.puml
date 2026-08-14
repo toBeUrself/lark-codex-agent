@@ -1,0 +1,67 @@
+@startuml
+title Lark Codex Agent 总体组件架构
+
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam packageStyle rectangle
+
+actor "授权用户" as User
+cloud "Lark Open Platform" as Lark
+cloud "OpenAI / ChatGPT" as OpenAI
+
+node "MacBook（真实用户会话）" as Mac {
+  component "LaunchAgent" as LaunchAgent
+  component "lark-cli" as LarkCli
+  component "Codex App Server" as CodexServer
+  component "caffeinate" as Caffeinate
+  database "SQLite\nagent.db" as DB
+  folder "白名单项目\n/Users/your-name/Projects/*" as Projects
+
+  rectangle "lark-codex-agent" as Agent {
+    component "LarkEventConsumer" as Consumer
+    component "LarkMessenger" as Messenger
+    component "CommandRouter" as Router
+    component "AuthorizationGuard" as Guard
+    component "TaskManager" as Tasks
+    component "ApprovalBridge" as Approval
+    component "CodexRpcClient" as Rpc
+    component "StateStore" as Store
+    component "SleepGuard" as Sleep
+
+    Consumer --> Router : 消息事件
+    Router --> Guard : 用户/项目鉴权
+    Guard --> Tasks : 合法指令
+    Tasks --> Rpc : thread/turn 操作
+    Rpc --> Approval : server request
+    Approval --> Messenger : 审批/追问通知
+    Tasks --> Messenger : 状态/结果通知
+    Tasks --> Store : 状态持久化
+    Approval --> Store : 待审批持久化
+    Tasks --> Sleep : 活跃任务计数
+  }
+
+  LaunchAgent --> Agent : 启动与保活
+  Consumer --> LarkCli : event consume\nNDJSON/stdout
+  Messenger --> LarkCli : messages-reply
+  Rpc <--> CodexServer : JSON-RPC/stdio
+  Store --> DB
+  Sleep --> Caffeinate
+  CodexServer --> Projects : 沙箱内读写/命令
+}
+
+User <--> Lark : 私聊指令、审批和结果
+Lark <--> LarkCli : Bot 长连接与消息 API
+CodexServer <--> OpenAI : ChatGPT 登录与模型请求
+
+note right of Approval
+审批响应绑定：
+task + thread + turn
++ JSON-RPC request id
+end note
+
+note bottom of Projects
+只能通过配置中的项目别名选择；
+用户消息不能直接指定任意路径。
+end note
+
+@enduml
