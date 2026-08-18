@@ -199,3 +199,4 @@ interactive_cards = true
 
 - [完整技术设计](./DESIGN.md)
 - [总体架构图](./uml/architecture.svg)
+- [核心类与数据模型图](./uml/detailed-architecture.svg)

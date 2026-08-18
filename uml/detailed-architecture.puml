@@ -1,0 +1,296 @@
+@startuml
+title Lark Codex Agent 核心类与数据模型
+
+left to right direction
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+hide empty members
+
+package "应用编排（app.rs）" as AppPackage {
+  class Agent <<orchestrator>> {
+    - config: ResolvedConfig
+    - store: Store
+    - rpc: Arc<RpcClient>
+    - messenger: LarkMessenger
+    - outbound_sequence: u64
+    - agent_messages: HashMap<String, String>
+    - loaded_threads: HashSet<String>
+    - approval_tokens: HashMap<String, String>
+    - interactive_cards_enabled: bool
+    --
+    + new(config, store, rpc, messenger): Agent
+    + set_interactive_cards_enabled(enabled): void
+    + recover_tasks(): Result<usize>
+    + active_task_count(): Result<usize>
+    + handle_lark_message(event): Result<void>
+    + handle_card_action(event): Result<void>
+    + handle_rpc_event(event): Result<void>
+    - execute_command(event, command): Result<void>
+    - start_task(event, project, prompt): Result<void>
+    - continue_task(event, task_id, prompt): Result<void>
+    - resolve_approval(...): Result<void>
+    - answer_question(...): Result<void>
+    - cancel_task(event, task_id): Result<void>
+  }
+}
+
+package "领域模型（model.rs / command.rs）" as DomainPackage {
+  class Task <<entity>> {
+    + id: String
+    + display_id: String
+    + owner_open_id: String
+    + source_message_id: String
+    + chat_id: String
+    + project_alias: String
+    + cwd: String
+    + thread_id: Option<String>
+    + turn_id: Option<String>
+    + status: TaskStatus
+    + prompt: String
+    + final_message: Option<String>
+  }
+
+  enum TaskStatus {
+    Queued
+    Starting
+    Running
+    WaitingApproval
+    WaitingInput
+    Completed
+    Failed
+    Interrupted
+    RecoveryRequired
+    --
+    + is_active(): bool
+  }
+
+  class PendingRequest <<entity>> {
+    + rpc_id: Value
+    + task_id: String
+    + kind: PendingRequestKind
+    + params: Value
+  }
+
+  enum PendingRequestKind {
+    CommandApproval
+    FileApproval
+    PermissionsApproval
+    UserInput
+  }
+
+  enum InboundCommand {
+    Start { project, prompt }
+    Status { task_id }
+    Continue { task_id, prompt }
+    Approve { task_id, session }
+    Deny { task_id, reason }
+    Answer { task_id, answer }
+    Cancel { task_id }
+    Help
+  }
+}
+
+package "配置（config.rs）" as ConfigPackage {
+  class Config <<configuration>> {
+    + lark: LarkConfig
+    + codex: CodexConfig
+    + runtime: RuntimeConfig
+    + projects: HashMap<String, ProjectConfig>
+    --
+    + load(path): Result<ResolvedConfig>
+    + resolve(): Result<ResolvedConfig>
+  }
+
+  class ResolvedConfig <<configuration>> {
+    + raw: Config
+    + projects: HashMap<String, PathBuf>
+  }
+
+  class LarkConfig <<configuration>> {
+    + allowed_user_ids: Vec<String>
+    + private_chat_only: bool
+    + interactive_cards: bool
+    + command: PathBuf
+    + approval_timeout_hours: u64
+  }
+
+  class CodexConfig <<configuration>> {
+    + command: PathBuf
+    + approval_policy: String
+    + sandbox: String
+    + approvals_reviewer: String
+    + model: Option<String>
+    + environment: HashMap<String, String>
+    + keychain_environment: HashMap<String, KeychainSecret>
+    --
+    + resolve_environment(): Result<HashMap<String, String>>
+  }
+
+  class RuntimeConfig <<configuration>> {
+    + max_concurrent_tasks: usize
+    + allow_session_approval: bool
+    + prevent_sleep_while_running: bool
+    + data_dir: PathBuf
+  }
+
+  class ProjectConfig <<configuration>> {
+    + path: PathBuf
+    + max_concurrent_tasks: usize
+  }
+
+  class KeychainSecret <<value object>> {
+    + service: String
+    + account: String
+  }
+}
+
+package "Lark 接入（lark.rs）" as LarkPackage {
+  class LarkConsumer <<adapter>> {
+    - child: Child
+    - _stdin: ChildStdin
+    --
+    + start(command): Result<(LarkConsumer, Receiver)>
+    + start_card_actions(command): Result<(LarkConsumer, Receiver)>
+    + shutdown(): Result<void>
+  }
+
+  class LarkMessenger <<adapter>> {
+    - command: PathBuf
+    --
+    + new(command): LarkMessenger
+    + reply(message_id, text, idempotency_key): Result<void>
+    + reply_card(message_id, card, idempotency_key): Result<void>
+  }
+
+  class LarkMessageEvent <<event>> {
+    + message_id: String
+    + sender_id: String
+    + sender_type: String
+    + chat_id: String
+    + chat_type: String
+    + message_type: String
+    + content: String
+    + reply_to: Option<String>
+  }
+
+  class LarkCardActionEvent <<event>> {
+    + event_id: String
+    + operator_id: String
+    + message_id: String
+    + chat_id: String
+    + action_tag: String
+    + action_value: String
+  }
+
+  enum LarkStreamEvent {
+    Message(LarkMessageEvent)
+    CardAction(LarkCardActionEvent)
+    InvalidLine(String)
+    Exited
+  }
+}
+
+package "Codex RPC（rpc.rs）" as RpcPackage {
+  class RpcClient <<adapter>> {
+    - writer: Sender<Value>
+    - pending: PendingMap
+    - next_id: AtomicU64
+    --
+    + start(command, environment): Result<(Arc<RpcClient>, Receiver)>
+    + request(method, params): Result<Value>
+    + notify(method, params): Result<void>
+    + respond(id, result): Result<void>
+    + respond_error(id, code, message): Result<void>
+    - initialize(): Result<void>
+  }
+
+  enum RpcEvent {
+    ServerRequest { id, method, params }
+    Notification { method, params }
+    InvalidMessage(Value)
+    ProcessExited(Option<i32>)
+  }
+}
+
+package "持久化与运行时（store.rs / runtime.rs）" as RuntimePackage {
+  class Store <<repository>> {
+    - connection: Connection
+    --
+    + open(path): Result<Store>
+    + mark_message_consumed(message_id, sender_id): Result<bool>
+    + insert_task(task): Result<void>
+    + get_task(display_id): Result<Option<Task>>
+    + get_task_by_thread(thread_id): Result<Option<Task>>
+    + active_count(): Result<usize>
+    + active_count_for_project(alias): Result<usize>
+    + mark_active_tasks_for_recovery(): Result<usize>
+    + list_recovery_tasks(): Result<Vec<Task>>
+    + set_thread(task_id, thread_id): Result<void>
+    + set_turn_and_status(task_id, turn_id, status): Result<void>
+    + finish_task(task_id, status, final_message): Result<void>
+    + insert_pending(request): Result<void>
+    + next_pending(task_id): Result<Option<PendingRequest>>
+    + resolve_pending(task_id, rpc_id, resolution): Result<void>
+    - migrate(): Result<void>
+  }
+
+  class InstanceGuard <<runtime>> {
+    - _file: File
+    --
+    + acquire(data_dir): Result<InstanceGuard>
+  }
+
+  class SleepGuard <<runtime>> {
+    - enabled: bool
+    - child: Option<Child>
+    --
+    + new(enabled): SleepGuard
+    + sync(has_active_tasks): Result<void>
+    + shutdown(): Result<void>
+    - stop(): Result<void>
+  }
+}
+
+Agent *-- ResolvedConfig : 配置
+Agent *-- Store : 持久化
+Agent *-- LarkMessenger : 回复
+Agent --> RpcClient : thread / turn / approval
+Agent ..> InboundCommand : 解析并执行
+Agent ..> LarkMessageEvent : 处理
+Agent ..> LarkCardActionEvent : 处理
+Agent ..> RpcEvent : 处理
+
+Task --> TaskStatus
+PendingRequest --> PendingRequestKind
+PendingRequest --> Task : task_id
+Store ..> Task : 读写
+Store ..> PendingRequest : 读写
+
+ResolvedConfig *-- Config : raw
+Config *-- LarkConfig
+Config *-- CodexConfig
+Config *-- RuntimeConfig
+Config *-- "1..*" ProjectConfig
+CodexConfig *-- "0..*" KeychainSecret
+
+LarkConsumer ..> LarkStreamEvent : 产生
+LarkStreamEvent ..> LarkMessageEvent
+LarkStreamEvent ..> LarkCardActionEvent
+RpcClient ..> RpcEvent : 产生
+
+note bottom of Agent
+Agent 是核心编排对象：鉴权、命令路由、任务状态流转、
+审批桥接和恢复逻辑目前都集中在该类型中。
+end note
+
+legend bottom
+  + 公有成员
+  - 私有成员
+  *-- 组合 / 持有
+  --> 直接依赖
+  ..> 事件或数据使用
+endlegend
+
+@enduml

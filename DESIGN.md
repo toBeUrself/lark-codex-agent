@@ -162,6 +162,8 @@ end note
 
 [查看渲染后的 SVG 总体架构图](./uml/architecture.svg)；另提供 [PNG 版本](./uml/architecture.png)。
 
+总体架构图侧重组件、进程和外部系统之间的关系。需要查看源码对象的属性、关键方法、状态枚举及依赖关系时，可参阅[核心类与数据模型图](./uml/detailed-architecture.svg)；另提供 [PlantUML 源文件](./uml/detailed-architecture.puml)和 [PNG 版本](./uml/detailed-architecture.png)。
+
 图中的安全边界是 MacBook 节点：Lark 仅负责传递用户意图和审批结果，不能直接执行本机命令；真正的命令执行始终由 Codex App Server 在指定沙箱和项目白名单内完成。
 
 ## 4. 技术选型

@@ -63,7 +63,8 @@ impl RpcClient {
         let (writer, mut writer_rx) = mpsc::channel::<Value>(256);
         let (event_tx, event_rx) = mpsc::channel(512);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-
+        // 没有把codex app server child stdin 暴露给Agent
+        // 而是选择用暴露channel的writer，把child的stdin固定在channel，避免混乱
         tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(message) = writer_rx.recv().await {
